@@ -1077,6 +1077,56 @@ inst_dir() {
     fi
 }
 
+# _is_host_dracut_file <path>
+# Returns success if <path> belongs to a dracut installation outside the
+# sysroot, i.e. dracut installed on the build host is used with --sysroot.
+_is_host_dracut_file() {
+    [[ ${dracutsysrootdir-} && ${dracutbasedir-} ]] \
+        && [[ $1 == "${dracutbasedir%/}"/* ]] \
+        && [[ $1 != "${dracutsysrootdir%/}"/* ]]
+}
+
+# _inst_host_dracut_file <hostonly> <resolve_deps> <src> [<dst>]
+# Install a file shipped with a dracut installation outside the sysroot (module
+# scripts, udev rules, systemd units, ...). dracut-install reads every source
+# relative to the sysroot, so copy the file directly. Executables must come from
+# the sysroot, so ELF files are refused. For scripts, the interpreter is
+# installed from the sysroot if dependencies are resolved, like dracut-install
+# does.
+_inst_host_dracut_file() {
+    local _hostonly_install=$1 _resolve_deps=$2 _src=$3
+    local _dst=${4:-$3}
+    local dstdir="${dstdir:-"$initdir"}"
+    local _shebang _interp
+
+    [[ -e ${dstdir}/${_dst} ]] && return 0 # already there
+    if [[ ! -f $_src ]]; then
+        dwarn "no source: '$_src'!"
+        return 1
+    fi
+    if is_elf "$_src"; then
+        derror "Refusing to install ELF file '$_src' from outside the sysroot '$dracutsysrootdir'."
+        return 1
+    fi
+
+    mkdir -p "${dstdir}/${_dst%/*}" || return 1
+    cp -fpL "$_src" "${dstdir}/${_dst}" || return 1
+
+    [[ $_hostonly_install ]] && printf "%s\n" "$_dst" >> "${dstdir}/lib/dracut/hostonly-files"
+    [[ ${loginstall-} ]] && printf "%s\n" "$_src" >> "${loginstall}/$BASHPID.log"
+
+    if [[ $_resolve_deps ]]; then
+        read -r _shebang < "$_src"
+        if [[ $_shebang == '#!'* ]]; then
+            read -r _interp _ <<< "${_shebang#\#!}"
+            if [[ $_interp ]]; then
+                inst_binary "$_interp" || return 1
+            fi
+        fi
+    fi
+    return 0
+}
+
 inst() {
     local dstdir="${dstdir:-"$initdir"}"
     local _ret _hostonly_install _resolve_deps
@@ -1086,6 +1136,10 @@ inst() {
     fi
     [[ -e ${dstdir}/"${2:-$1}" ]] && return 0 # already there
     [[ ${DRACUT_RESOLVE_LAZY-} ]] || _resolve_deps=1
+    if _is_host_dracut_file "$1"; then
+        _inst_host_dracut_file "${_hostonly_install-}" "${_resolve_deps-}" "$@"
+        return
+    fi
     if $DRACUT_INSTALL ${dracutsysrootdir:+-r "$dracutsysrootdir"} ${dstdir:+-D "$dstdir"} ${loginstall:+-L "$loginstall"} ${_resolve_deps:+-l} ${DRACUT_FIPS_MODE:+-f} ${_hostonly_install:+-H} "$@"; then
         return 0
     else
@@ -1110,6 +1164,10 @@ inst_binary() {
 inst_script() {
     local _ret _resolve_deps
     [[ ${DRACUT_RESOLVE_LAZY-} ]] || _resolve_deps=1
+    if _is_host_dracut_file "$1"; then
+        dstdir="$initdir" _inst_host_dracut_file "" "${_resolve_deps-}" "$@"
+        return
+    fi
     if $DRACUT_INSTALL ${dracutsysrootdir:+-r "$dracutsysrootdir"} ${initdir:+-D "$initdir"} ${loginstall:+-L "$loginstall"} ${_resolve_deps:+-l} ${DRACUT_FIPS_MODE:+-f} "$@"; then
         return 0
     else
@@ -1133,6 +1191,10 @@ inst_simple() {
         fi
     fi
     [[ -e ${dstdir}/"${2:-$1}" ]] && return 0 # already there
+    if _is_host_dracut_file "$1"; then
+        _inst_host_dracut_file "${_hostonly_install-}" "" "$@"
+        return
+    fi
     if [[ $1 == /* ]]; then
         if [[ ! -e ${dracutsysrootdir-}/${1#"${dracutsysrootdir-}"} ]]; then
             dwarn "no source: '$1'!"
